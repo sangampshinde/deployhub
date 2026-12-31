@@ -1,0 +1,89 @@
+name: AWS Auto Shutdown / Power Control
+
+on:
+  schedule:
+    # Auto-stop every night at 22:00 IST (16:30 UTC) to avoid idle AWS charges
+    - cron: '30 16 * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target AWS environment
+        required: true
+        type: choice
+        default: staging
+        options:
+          - staging
+          - production
+      action:
+        description: Power action to perform
+        required: true
+        type: choice
+        default: stop
+        options:
+          - stop
+          - start
+          - status
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+
+jobs:
+  power-control:
+    name: ${{ inputs.action || 'stop' }} ${{ inputs.environment || 'staging' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'staging' }}
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Manage EC2 and optional RDS instance
+        env:
+          ACTION: ${{ inputs.action || 'stop' }}
+          EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+          RDS_INSTANCE_ID: ${{ secrets.RDS_INSTANCE_ID }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${EC2_INSTANCE_ID:-}" ]; then
+            echo "EC2_INSTANCE_ID secret is not set for this environment. Skipping EC2 action."
+            exit 0
+          fi
+
+          case "$ACTION" in
+            stop)
+              echo "Stopping EC2 instance: $EC2_INSTANCE_ID"
+              aws ec2 stop-instances --instance-ids "$EC2_INSTANCE_ID"
+              if [ -n "${RDS_INSTANCE_ID:-}" ]; then
+                echo "Stopping RDS instance: $RDS_INSTANCE_ID"
+                aws rds stop-db-instance --db-instance-identifier "$RDS_INSTANCE_ID" || true
+              fi
+              ;;
+            start)
+              echo "Starting EC2 instance: $EC2_INSTANCE_ID"
+              aws ec2 start-instances --instance-ids "$EC2_INSTANCE_ID"
+              aws ec2 wait instance-running --instance-ids "$EC2_INSTANCE_ID"
+              if [ -n "${RDS_INSTANCE_ID:-}" ]; then
+                echo "Starting RDS instance: $RDS_INSTANCE_ID"
+                aws rds start-db-instance --db-instance-identifier "$RDS_INSTANCE_ID" || true
+              fi
+              ;;
+            status)
+              aws ec2 describe-instances \
+                --instance-ids "$EC2_INSTANCE_ID" \
+                --query "Reservations[].Instances[].{ID:InstanceId,State:State.Name,PublicIP:PublicIpAddress}" \
+                --output table
+              if [ -n "${RDS_INSTANCE_ID:-}" ]; then
+                aws rds describe-db-instances \
+                  --db-instance-identifier "$RDS_INSTANCE_ID" \
+                  --query "DBInstances[].{ID:DBInstanceIdentifier,Status:DBInstanceStatus}" \
+                  --output table
+              fi
+              ;;
+          esac

@@ -1,0 +1,92 @@
+name: Deploy to AWS Production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Optional existing image tag to deploy (for rollback or promotion)
+        required: false
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_BACKEND_REPO: deployhub-backend
+  ECR_FRONTEND_REPO: deployhub-frontend
+
+jobs:
+  build-and-deploy-prod:
+    name: Build, Push to ECR & Deploy Production
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve image tag
+        id: meta
+        run: |
+          if [ -n "${{ github.event.inputs.image_tag }}" ]; then
+            echo "tag=${{ github.event.inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+            echo "skip_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=prod-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "skip_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push backend image
+        if: steps.meta.outputs.skip_build == 'false'
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker build -t "$REGISTRY/$ECR_BACKEND_REPO:$TAG" -t "$REGISTRY/$ECR_BACKEND_REPO:latest" ./backend
+          docker push "$REGISTRY/$ECR_BACKEND_REPO:$TAG"
+          docker push "$REGISTRY/$ECR_BACKEND_REPO:latest"
+
+      - name: Build and push frontend image
+        if: steps.meta.outputs.skip_build == 'false'
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker build -t "$REGISTRY/$ECR_FRONTEND_REPO:$TAG" -t "$REGISTRY/$ECR_FRONTEND_REPO:latest" ./frontend
+          docker push "$REGISTRY/$ECR_FRONTEND_REPO:$TAG"
+          docker push "$REGISTRY/$ECR_FRONTEND_REPO:latest"
+
+      - name: Deploy on production EC2 over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          AWS_REGION: ${{ env.AWS_REGION }}
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          envs: REGISTRY,TAG,AWS_REGION,AWS_ACCOUNT_ID
+          script: |
+            set -euo pipefail
+            cd /opt/deployhub
+            aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+            export AWS_REGION AWS_ACCOUNT_ID IMAGE_TAG="$TAG"
+            docker compose -f docker/docker-compose.prod.yml --env-file .env.prod pull
+            docker compose -f docker/docker-compose.prod.yml --env-file .env.prod up -d --remove-orphans
+            sleep 5
+            curl -fsS http://127.0.0.1/api/health
+            docker image prune -f
